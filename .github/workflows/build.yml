@@ -1,0 +1,2119 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Theos
+        run: |
+          export THEOS=$HOME/theos
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          curl -sL https://github.com/theos/sdks/archive/master.zip -o /tmp/s.zip
+          ditto -xk /tmp/s.zip /tmp/s
+          sudo mv /tmp/s/sdks-master/* $THEOS/sdks/ || true
+          sudo chown -R $(whoami) $THEOS
+          brew install ldid || true
+
+      - name: Prepare
+        run: |
+          cat > Makefile <<'MK'
+          TARGET := iphone:clang:latest:15.0
+          ARCHS := arm64
+
+          include $(THEOS)/makefiles/common.mk
+
+          LIBRARY_NAME = FortniteESP
+          FortniteESP_FILES = ESP.mm
+          FortniteESP_CFLAGS = -fobjc-arc -O2 -std=c++17 -Wno-unused-function -Wno-error -Wno-deprecated-declarations -Wno-nullability-completeness -Wno-self-assign
+
+          FortniteESP_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics
+
+          include $(THEOS_MAKE_PATH)/library.mk
+          MK
+
+          cat > ESP.mm <<'SRC'
+          // iPhone / iOS arm64 - Fortnite 12.61.0_1798132097 (EZFN) - UE 4.25 - build 21
+          // ESP + aimbot (hold na dotyk) + hitbox + no recoil + magic bullet
+          // PersistentLevel 0x30 | Levels 0x28 | Actors 0xA0 | LocalPlayers 0x38
+          // ControlRotation 0x288 | AcknowledgedPawn 0x3A8 | PlayerCameraManager 0x3D8
+          // CameraCachePrivate 0x410 | PlayerState 0x250 | PlayerName 0x3A8
+          // RootComponent 0x150 | RelativeLocation 0x128 | Mesh 0x2D0 | ComponentToWorld 0x1C0
+
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <dispatch/dispatch.h>
+          #import <mach/mach.h>
+          #import <mach/vm_region.h>
+          #import <mach-o/dyld.h>
+          #import <mach-o/loader.h>
+          #include <string.h>
+          #include <math.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdarg.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <signal.h>
+          #include <execinfo.h>
+          #include <sys/ucontext.h>
+          #include <atomic>
+          #include <chrono>
+          #include <mutex>
+          #include <thread>
+          #include <string>
+          #include <vector>
+          #include <algorithm>
+
+          static const uint64_t MINP = 0x100000000ULL;
+          static const uint64_t MAXP = 0x7FFFFFFFFFFFULL;
+          static const size_t   CHUNK_SZ = 1u << 18;
+          static NSString *const kBuild = @"12.61.0_1798132097";
+
+          namespace {
+
+          struct Vec3 {
+              float x, y, z;
+              Vec3 operator-(const Vec3 &o) const { return {x - o.x, y - o.y, z - o.z}; }
+              float Dot(const Vec3 &o) const { return x * o.x + y * o.y + z * o.z; }
+              float Len() const { return sqrtf(x * x + y * y + z * z); }
+          };
+          struct Rot { float Pitch, Yaw, Roll; };
+          struct PosRef { int32_t root, loc, mode, ctw; };
+          struct Cand { uint64_t world; int32_t lvl, arr, count; bool lvlArr; };
+          struct Box { float x, y, w, h; std::string text; };
+          using Region = std::pair<uint64_t, uint64_t>;
+
+          static inline bool Rd(uint64_t a, void *o, size_t s) {
+              if (a < MINP || a > MAXP || s == 0) return false;
+              if (a + s < a || a + s > MAXP) return false;
+              vm_size_t got = 0;
+              kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                                   (vm_size_t)s, (vm_address_t)o, &got);
+              return kr == KERN_SUCCESS && got == s;
+          }
+          template <typename T> static inline bool RdT(uint64_t a, T &o) { return Rd(a, &o, sizeof(T)); }
+
+          static inline bool Wr(uint64_t a, const void *s, size_t n) {
+              if (a < MINP || a > MAXP || !n) return false;
+              return vm_write(mach_task_self(), (vm_address_t)a, (vm_address_t)s,
+                              (mach_msg_type_number_t)n) == KERN_SUCCESS;
+          }
+
+          static std::mutex gLogLock;
+          static FILE *gLogFile = NULL;
+          static int gCrashFd = -1;
+
+          static void RawWrite(const char *s, size_t n) {
+              if (gCrashFd >= 0) { ssize_t r = write(gCrashFd, s, n); (void)r; }
+          }
+
+          static void FlogRaw(const char *s) {
+              NSLog(@"[FortniteESP] %s", s);
+              if (gLogFile) { fprintf(gLogFile, "%s\n", s); fflush(gLogFile); }
+          }
+
+          static void FlogInit(void) {
+              if (gLogFile) return;
+              @autoreleasepool {
+                  NSArray *d = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                  NSString *p = d.count ? d[0] : NSTemporaryDirectory();
+                  p = [p stringByAppendingPathComponent:@"venice_esp.log"];
+                  gLogFile = fopen(p.UTF8String, "a");
+                  gCrashFd = open(p.UTF8String, O_WRONLY | O_APPEND | O_CREAT, 0644);
+              }
+              FlogRaw("=== start sesji ===");
+          }
+
+          static void Flog(const char *fmt, ...) {
+              char buf[512];
+              va_list ap; va_start(ap, fmt);
+              vsnprintf(buf, sizeof buf, fmt, ap);
+              va_end(ap);
+              std::lock_guard<std::mutex> lk(gLogLock);
+              if (!gLogFile) FlogInit();
+              FlogRaw(buf);
+          }
+
+          static void CrashHandler(int sig, siginfo_t *si, void *uc) {
+              char buf[256];
+              uintptr_t pc = 0, far = 0;
+              if (uc) pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+              if (si) far = (uintptr_t)si->si_addr;
+              int n = snprintf(buf, sizeof buf, "\n!!! CRASH sig %d addr 0x%lx pc 0x%lx\n",
+                               sig, (unsigned long)far, (unsigned long)pc);
+              RawWrite(buf, (size_t)n);
+              void *frames[48];
+              int f = backtrace(frames, 48);
+              backtrace_symbols_fd(frames, f, gCrashFd >= 0 ? gCrashFd : 2);
+              signal(sig, SIG_DFL);
+              raise(sig);
+          }
+
+          static void InstallHandlers(void) {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof sa);
+              sa.sa_sigaction = CrashHandler;
+              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGSEGV, &sa, NULL);
+              sigaction(SIGBUS, &sa, NULL);
+              sigaction(SIGABRT, &sa, NULL);
+              sigaction(SIGILL, &sa, NULL);
+              sigaction(SIGFPE, &sa, NULL);
+          }
+
+          std::vector<Region> gBss, gData, gRo, gImgRo, gHeap;
+
+          std::mutex gLock;
+          char gStatus[192] = "start";
+
+          std::atomic<bool> gBusy{false};
+          std::atomic<bool> gReady{false};
+          std::atomic<bool> gStop{false};
+          std::atomic<bool> gPawnBusy{false};
+          std::atomic<bool> gFrameBusy{false};
+          std::atomic<bool> gHit{false};
+
+          std::atomic<bool>  gEspOn{false};
+          std::atomic<bool>  gAimOn{false};
+          std::atomic<bool>  gAimHold{false};
+          std::atomic<bool>  gTouching{false};
+          std::atomic<bool>  gPauseOnTouch{true};
+          std::atomic<bool>  gMagic{false};
+          std::atomic<bool>  gHitbox{false};
+          std::atomic<bool>  gNoRecoil{false};
+          std::atomic<bool>  gShowNames{true};
+          std::atomic<bool>  gShowDist{true};
+          std::atomic<int>   gAimFov{45};
+          std::atomic<float> gScrW{400.f}, gScrH{800.f};
+          static float gAimSmooth = 0.45f;
+          static int   gFrameTick = 0;
+          static int   gRebuildN = 0;
+          static int   gEmptyRebuilds = 0;
+          static int   gAutoRescans = 0;
+
+          std::atomic<uint64_t> gPhaseBytes{0};
+          std::atomic<int64_t>  gDeadlineNs{0};
+          size_t gPhaseLimit = 0;
+          bool gRequireVt = true;
+          int gThreads = 3;
+
+          std::atomic<uint64_t> gStatPtr{0}, gStatVt{0}, gStatCls{0}, gStatLvl{0}, gStatArr{0}, gStatActor{0};
+
+          std::mutex gTriedLock;
+          std::vector<uint64_t> gTried;
+
+          uint64_t gWorld = 0;
+          int32_t gActorCount = 0;
+
+          std::vector<uint64_t> gPawns;
+
+          std::mutex gBoxLock;
+          std::vector<Box> gBoxes;
+
+          uint64_t gNamePool = 0;
+
+          int32_t gLvlOff = 0x30, gArrOff = 0xA0, gGIOff = 0x40, gLpsOff = 0x38, gPCOff = 0x30;
+          int32_t gPawnOff = 0x3A8, gCamOff = 0x3D8, gRotOff = 0x288;
+          int32_t gPSOff = 0x250, gNameOff = 0x3A8;
+          int32_t gCamCache = 0x410;
+          int32_t gMeshOff = 0x2D0, gBoneOff = 0, gCtwOff = 0x1C0;
+          bool    gLvlArr = false;
+          bool    gHaveNames = false;
+          PosRef  gPos = {0x150, 0x128, 0, 0};
+
+          static const int32_t kWorldLevelOffs[] = {0x30, 0x28, 0x38, 0x40, 0x48};
+          static const int32_t kLevelActorOffs[] = {0xA0, 0x98, 0xA8, 0xB0, 0x90};
+          static const int32_t kGIOffs[]         = {0x40, 0x38, 0x48, 0x30};
+          static const int32_t kLpsOffs[]        = {0x38, 0x30, 0x40, 0x28};
+          static const int32_t kPCOffs[]         = {0x30, 0x28, 0x38, 0x40};
+          static const int32_t kRootOffs[]       = {0x150, 0x148, 0x158, 0x140, 0x160, 0x130};
+          static const int32_t kLocOffs[]        = {0x128, 0x120, 0x130, 0x11C, 0x134, 0x138};
+          static const int32_t kCtwOffs[]        = {0x1D0, 0x1C0, 0x1E0, 0x1B0, 0x1F0};
+          static const int32_t kPSOffs[]         = {0x250, 0x248, 0x258, 0x240, 0x260};
+          static const int32_t kNameOffs[]       = {0x3A8, 0x3B0, 0x3A0, 0x398};
+
+          static void Log(const std::string &s) {
+              { std::lock_guard<std::mutex> lk(gLock); snprintf(gStatus, sizeof gStatus, "%s", s.c_str()); }
+              Flog("%s", s.c_str());
+          }
+
+          static bool IsPtr(uint64_t v) { return v >= MINP && v <= MAXP; }
+          static bool Finite(float f) { return f == f && f > -1e9f && f < 1e9f; }
+
+          static bool VecOk(const Vec3 &v) {
+              if (!Finite(v.x) || !Finite(v.y) || !Finite(v.z)) return false;
+              if (fabsf(v.x) > 900000.f || fabsf(v.y) > 900000.f || fabsf(v.z) > 900000.f) return false;
+              if (v.x == 0.f && v.y == 0.f && v.z == 0.f) return false;
+              return true;
+          }
+
+          static bool RotOk(const Rot &r) {
+              if (!Finite(r.Pitch) || !Finite(r.Yaw) || !Finite(r.Roll)) return false;
+              if (fabsf(r.Pitch) > 89.5f || fabsf(r.Yaw) > 400.f || fabsf(r.Roll) > 30.f) return false;
+              if (r.Pitch == 0.f && r.Yaw == 0.f) return false;
+              return true;
+          }
+
+          static bool InRange(const std::vector<Region> &set, uint64_t v) {
+              size_t lo = 0, hi = set.size();
+              while (lo < hi) {
+                  size_t m = (lo + hi) >> 1;
+                  if (set[m].second <= v) lo = m + 1; else hi = m;
+              }
+              if (lo >= set.size()) return false;
+              return v >= set[lo].first;
+          }
+
+          static bool InHeap(uint64_t v) { return InRange(gHeap, v); }
+
+          static void SortRanges(std::vector<Region> &w) {
+              std::sort(w.begin(), w.end(),
+                        [](const Region &a, const Region &b) { return a.first < b.first; });
+          }
+
+          static bool OutOfTime() {
+              return std::chrono::steady_clock::now().time_since_epoch().count() > gDeadlineNs.load();
+          }
+
+          static void BuildHeapMap() {
+              gHeap.clear();
+              vm_address_t addr = (vm_address_t)MINP;
+              while ((uint64_t)addr < MAXP) {
+                  vm_size_t size = 0;
+                  vm_region_basic_info_data_64_t info;
+                  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+                  mach_port_t obj = MACH_PORT_NULL;
+                  if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                   (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+                  if (!size) break;
+                  uint64_t s = (uint64_t)addr;
+                  uint64_t e = s + (uint64_t)size;
+                  addr = (vm_address_t)e;
+                  if (!(info.protection & VM_PROT_READ)) continue;
+                  if (!(info.protection & VM_PROT_WRITE)) continue;
+                  if (info.protection & VM_PROT_EXECUTE) continue;
+                  if (e <= s + 0x40) continue;
+                  gHeap.push_back({s, e});
+              }
+              SortRanges(gHeap);
+              Flog("mapa sterty: %zu regionow", gHeap.size());
+          }
+
+          static uint64_t Image(uint32_t *outIdx) {
+              uint32_t n = _dyld_image_count();
+              for (uint32_t i = 0; i < n; i++) {
+                  const char *nm = _dyld_get_image_name(i);
+                  if (!nm) continue;
+                  const char *b = strrchr(nm, '/'); b = b ? b + 1 : nm;
+                  if (strstr(b, "Fortnite") || strstr(b, "EZFN") || strstr(b, "fortnite")) {
+                      const mach_header_64 *h = (const mach_header_64 *)_dyld_get_image_header(i);
+                      if (h && h->magic == MH_MAGIC_64) {
+                          Flog("obraz gry: %s", nm);
+                          if (outIdx) *outIdx = i;
+                          return (uint64_t)h;
+                      }
+                  }
+              }
+              if (n) {
+                  const mach_header_64 *h = (const mach_header_64 *)_dyld_get_image_header(0);
+                  const char *nm = _dyld_get_image_name(0);
+                  if (h && h->magic == MH_MAGIC_64) {
+                      if (nm) Flog("obraz glowny: %s", nm);
+                      if (outIdx) *outIdx = 0;
+                      return (uint64_t)h;
+                  }
+              }
+              return 0;
+          }
+
+          static void Segments(uint64_t hdr, uint32_t idx) {
+              const mach_header_64 *mh = (const mach_header_64 *)hdr;
+              intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
+              uint32_t off = sizeof(mach_header_64);
+              for (uint32_t i = 0; i < mh->ncmds && i < 16384; i++) {
+                  const load_command *lc = (const load_command *)(hdr + off);
+                  if (!lc->cmdsize) break;
+                  if (lc->cmd == LC_SEGMENT_64) {
+                      const segment_command_64 *sg = (const segment_command_64 *)lc;
+                      bool dataSeg = strncmp(sg->segname, "__DATA", 6) == 0;
+                      bool textSeg = strncmp(sg->segname, "__TEXT", 6) == 0;
+                      const section_64 *sc = (const section_64 *)((uintptr_t)sg + sizeof(segment_command_64));
+                      for (uint32_t k = 0; k < sg->nsects; k++) {
+                          if (!sc[k].size || sc[k].size < 0x40) continue;
+                          uint64_t lo = sc[k].addr + slide;
+                          uint64_t hi = lo + sc[k].size;
+                          if (hi <= lo + 0x40) continue;
+                          bool bss = strncmp(sc[k].sectname, "__bss", 5) == 0 ||
+                                     strncmp(sc[k].sectname, "__common", 8) == 0 ||
+                                     strncmp(sc[k].sectname, "__thread_bss", 12) == 0 ||
+                                     strncmp(sc[k].sectname, "__thread_common", 15) == 0;
+                          bool ro = strncmp(sc[k].sectname, "__const", 7) == 0 ||
+                                    strncmp(sc[k].sectname, "__cstring", 9) == 0 ||
+                                    strncmp(sc[k].sectname, "__objc_", 7) == 0 ||
+                                    strncmp(sc[k].sectname, "__got", 5) == 0 ||
+                                    strncmp(sc[k].sectname, "__la_symbol_ptr", 15) == 0;
+                          if (bss) gBss.push_back({lo, hi});
+                          else if (ro) gRo.push_back({lo, hi});
+                          else if (dataSeg) gData.push_back({lo, hi});
+                          else if (!textSeg) gRo.push_back({lo, hi});
+                      }
+                  }
+                  off += lc->cmdsize;
+              }
+              SortRanges(gBss); SortRanges(gData); SortRanges(gRo);
+              gImgRo = gRo;
+              gImgRo.insert(gImgRo.end(), gData.begin(), gData.end());
+              SortRanges(gImgRo);
+              Flog("regiony bss:%zu data:%zu ro:%zu", gBss.size(), gData.size(), gRo.size());
+          }
+
+          static std::string FString(uint64_t addr) {
+              uint64_t data = 0;
+              int32_t num = 0;
+              if (!RdT(addr, data) || !RdT(addr + 8, num)) return "";
+              if (!data || num <= 1 || num > 64) return "";
+              if (!InHeap(data)) return "";
+              std::string out;
+              out.reserve(num);
+              for (int32_t i = 0; i < num - 1; i++) {
+                  uint16_t c = 0;
+                  if (!RdT(data + (uint64_t)i * 2, c) || !c) break;
+                  out += (char)(c & 0xFF);
+              }
+              return out;
+          }
+
+          static bool NameOk(const std::string &s) {
+              if (s.empty() || s.size() > 40) return false;
+              for (char c : s) if (c < 32 || c > 126) return false;
+              return true;
+          }
+
+          static bool ReadNameEntry(uint32_t idx, std::string &out) {
+              if (!gNamePool) return false;
+              uint64_t blk = 0;
+              if (!RdT(gNamePool + 0x10 + (uint64_t)(idx >> 16) * 8, blk) || !blk) return false;
+              if (!InHeap(blk)) return false;
+              uint64_t e = blk + (uint64_t)(idx & 0xFFFF) * 2;
+              uint16_t h = 0;
+              if (!RdT(e, h)) return false;
+              uint32_t len = (uint32_t)(h >> 1);
+              bool wide = (h & 1) != 0;
+              if (len == 0 || len > 100) return false;
+              std::string s;
+              s.reserve(len);
+              for (uint32_t i = 0; i < len; i++) {
+                  if (wide) {
+                      uint16_t c = 0;
+                      if (!RdT(e + 2 + (uint64_t)i * 2, c)) return false;
+                      s += (char)(c & 0xFF);
+                  } else {
+                      char c = 0;
+                      if (!RdT(e + 2 + (uint64_t)i, c)) return false;
+                      s += c;
+                  }
+              }
+              out = s;
+              return true;
+          }
+
+          static bool NameEntryAt(uint64_t blk, uint32_t idx, std::string &out) {
+              uint64_t e = blk + (uint64_t)idx * 2;
+              uint16_t h = 0;
+              if (!RdT(e, h)) return false;
+              uint32_t len = (uint32_t)(h >> 1);
+              if (len == 0 || len > 40) return false;
+              std::string s;
+              for (uint32_t i = 0; i < len; i++) {
+                  char c = 0;
+                  if (!RdT(e + 2 + (uint64_t)i, c)) return false;
+                  s += c;
+              }
+              out = s;
+              return true;
+          }
+
+          static bool FindGNames() {
+              std::vector<Region> all = gBss;
+              all.insert(all.end(), gData.begin(), gData.end());
+              for (auto &r : all) {
+                  for (uint64_t p = r.first; p + 0x40 < r.second; p += 8) {
+                      uint32_t cb = 0, cur = 0;
+                      uint64_t b0 = 0, b1 = 0;
+                      if (!RdT(p + 8, cb) || cb > 64) continue;
+                      if (!RdT(p + 0xC, cur) || cur > 0x30000) continue;
+                      if (!RdT(p + 0x10, b0) || !InHeap(b0)) continue;
+                      if (!RdT(p + 0x18, b1) || !InHeap(b1)) continue;
+                      if (b1 < b0 || b1 - b0 > 0x40000) continue;
+                      std::string n0, n1;
+                      if (!NameEntryAt(b0, 0, n0) || n0 != "None") continue;
+                      if (!NameEntryAt(b0, 1, n1) || n1 != "ByteProperty") continue;
+                      gNamePool = p;
+                      Flog("GNames 0x%llX (chunk %u)", p, cb);
+                      return true;
+                  }
+              }
+              Flog("GNames nie znalezione");
+              return false;
+          }
+
+          static std::string ClassNameOf(uint64_t obj) {
+              uint64_t cls = 0;
+              if (!RdT(obj + 0x10, cls) || !IsPtr(cls) || !InHeap(cls)) return "";
+              uint32_t idx = 0;
+              if (!RdT(cls + 0x18, idx)) return "";
+              std::string s;
+              if (!ReadNameEntry(idx, s)) return "";
+              return s;
+          }
+
+          static bool ReadLevel(uint64_t w, uint64_t &lvl) {
+              uint64_t a = 0;
+              if (!RdT(w + gLvlOff, a) || !IsPtr(a)) return false;
+              if (!gLvlArr) { lvl = a; return true; }
+              uint64_t e = 0;
+              if (!RdT(a, e) || !IsPtr(e) || !InHeap(e)) return false;
+              lvl = e;
+              return true;
+          }
+
+          static bool GetLevel(uint64_t w, int32_t lo, uint64_t &out, bool &wasArr) {
+              uint64_t a = 0;
+              if (!RdT(w + lo, a) || !IsPtr(a)) return false;
+              uint64_t c = 0;
+              if (RdT(a + 0x10, c) && IsPtr(c) && InHeap(c)) { out = a; wasArr = false; return true; }
+              int32_t n = 0, mx = 0;
+              if (!RdT(w + lo + 8, n) || n <= 0 || n > 64) return false;
+              if (!RdT(w + lo + 12, mx) || mx < n) return false;
+              uint64_t e = 0, ec = 0;
+              if (!RdT(a, e) || !IsPtr(e) || !InHeap(e)) return false;
+              if (!RdT(e + 0x10, ec) || !IsPtr(ec) || !InHeap(ec)) return false;
+              out = e; wasArr = true;
+              return true;
+          }
+
+          static bool ReadPos(uint64_t a, const PosRef &p, Vec3 &v) {
+              if (!IsPtr(a)) return false;
+              uint64_t r = 0;
+              if (!RdT(a + p.root, r) || !IsPtr(r) || !InHeap(r)) return false;
+              if (p.mode == 0) return RdT(r + p.loc, v) && VecOk(v);
+              return RdT(r + p.ctw + 0x10, v) && VecOk(v);
+          }
+
+          static bool FindPos(uint64_t a, PosRef &p) {
+              if (!IsPtr(a) || (a & 0xF)) return false;
+              for (int32_t ro : kRootOffs) {
+                  uint64_t r = 0;
+                  if (!RdT(a + ro, r) || !IsPtr(r) || !InHeap(r)) continue;
+                  for (int32_t lo : kLocOffs) {
+                      Vec3 v{};
+                      if (!RdT(r + lo, v) || !VecOk(v)) continue;
+                      p.root = ro; p.loc = lo; p.mode = 0; p.ctw = 0;
+                      return true;
+                  }
+                  for (int32_t co : kCtwOffs) {
+                      Vec3 v{};
+                      if (!RdT(r + co + 0x10, v) || !VecOk(v)) continue;
+                      p.root = ro; p.loc = 0; p.mode = 1; p.ctw = co;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static bool ActorOk(uint64_t a) {
+              PosRef p;
+              return FindPos(a, p);
+          }
+
+          static int SampleActors(uint64_t arr, int32_t n) {
+              int good = 0;
+              for (int k = 1; k <= 5; k++) {
+                  int64_t i = (int64_t)n * k / 6;
+                  if (i < 0 || i >= n) continue;
+                  uint64_t a = 0;
+                  if (!RdT(arr + (uint64_t)i * 8, a) || !IsPtr(a) || !InHeap(a)) continue;
+                  if (!ActorOk(a)) continue;
+                  good++;
+              }
+              return good;
+          }
+
+          static Vec3 QuatRot(const float q[4], const Vec3 &v) {
+              float x = q[0], y = q[1], z = q[2], w = q[3];
+              float tx = 2.f * (y * v.z - z * v.y);
+              float ty = 2.f * (z * v.x - x * v.z);
+              float tz = 2.f * (x * v.y - y * v.x);
+              return { v.x + w * tx + (y * tz - z * ty),
+                       v.y + w * ty + (z * tx - x * tz),
+                       v.z + w * tz + (x * ty - y * tx) };
+          }
+
+          static bool BonePoint(uint64_t a, int idx, Vec3 &out) {
+              if (!gMeshOff || !gBoneOff || !gCtwOff) return false;
+              uint64_t mesh = 0;
+              if (!RdT(a + gMeshOff, mesh) || !IsPtr(mesh) || !InHeap(mesh)) return false;
+              uint64_t arr = 0;
+              int32_t n = 0, mx = 0;
+              if (!RdT(mesh + gBoneOff, arr) || !IsPtr(arr) || !InHeap(arr)) return false;
+              if (!RdT(mesh + gBoneOff + 8, n) || idx >= n) return false;
+              if (!RdT(mesh + gBoneOff + 12, mx) || mx < n) return false;
+              uint64_t e = arr + (uint64_t)idx * 48;
+              float q[4]; Vec3 t{}, sc{};
+              if (!RdT(e, q) || !RdT(e + 0x10, t) || !RdT(e + 0x20, sc)) return false;
+              float qn = sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+              if (qn < 0.9f || qn > 1.1f) return false;
+              if (!Finite(t.x) || !Finite(t.y) || !Finite(t.z)) return false;
+              Vec3 v{ t.x * sc.x, t.y * sc.y, t.z * sc.z };
+              Vec3 r = QuatRot(q, v);
+              float cq[4]; Vec3 ct{};
+              if (!RdT(mesh + gCtwOff, cq) || !RdT(mesh + gCtwOff + 0x10, ct)) return false;
+              Vec3 w = QuatRot(cq, r);
+              out = { w.x + ct.x, w.y + ct.y, w.z + ct.z };
+              return Finite(out.x) && Finite(out.y) && Finite(out.z);
+          }
+
+          static bool TargetPoint(uint64_t a, const Vec3 &feet, Vec3 &out) {
+              if (gHitbox) {
+                  const int cand[] = {6, 8, 7, 5, 10};
+                  for (int b : cand) {
+                      Vec3 p{};
+                      if (!BonePoint(a, b, p)) continue;
+                      if (p.z > feet.z + 60.f && p.z < feet.z + 300.f) { out = p; return true; }
+                  }
+              }
+              out = { feet.x, feet.y, feet.z + 168.f };
+              return true;
+          }
+
+          static bool FindMeshOffsets(uint64_t pawn) {
+              if (gMeshOff && gBoneOff && gCtwOff) {
+                  uint64_t m = 0;
+                  if (RdT(pawn + gMeshOff, m) && IsPtr(m) && InHeap(m) &&
+                      ClassNameOf(m).find("SkeletalMesh") != std::string::npos) return true;
+                  gBoneOff = 0;
+              }
+              for (int32_t o = 0x1C0; o <= 0x420; o += 8) {
+                  uint64_t mesh = 0;
+                  if (!RdT(pawn + o, mesh) || !IsPtr(mesh) || !InHeap(mesh)) continue;
+                  std::string cn = ClassNameOf(mesh);
+                  if (cn.find("SkeletalMesh") == std::string::npos) continue;
+                  int32_t ctw = 0;
+                  for (int32_t c = 0x100; c <= 0x300; c += 8) {
+                      float q[4]; Vec3 t{};
+                      if (!RdT(mesh + c, q) || !RdT(mesh + c + 0x10, t)) continue;
+                      float n = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+                      if (n < 0.97f || n > 1.03f) continue;
+                      if (!Finite(t.x) || fabsf(t.x) > 900000.f) continue;
+                      ctw = c;
+                      break;
+                  }
+                  if (!ctw) continue;
+                  int32_t bo = 0;
+                  for (int32_t b = 0x200; b <= 0x7C0; b += 8) {
+                      uint64_t arr = 0;
+                      int32_t n = 0, mx = 0;
+                      if (!RdT(mesh + b, arr) || !IsPtr(arr) || !InHeap(arr)) continue;
+                      if (!RdT(mesh + b + 8, n) || n < 60 || n > 400) continue;
+                      if (!RdT(mesh + b + 12, mx) || mx < n) continue;
+                      Vec3 tr{};
+                      if (!RdT(arr + 6 * 48 + 0x10, tr) || !Finite(tr.x)) continue;
+                      bo = b;
+                      break;
+                  }
+                  if (!bo) continue;
+                  gMeshOff = o; gCtwOff = ctw; gBoneOff = bo;
+                  Flog("hitbox: mesh 0x%X ctw 0x%X bones 0x%X", o, ctw, bo);
+                  return true;
+              }
+              Flog("hitbox: brak kosci");
+              return false;
+          }
+
+          static bool IsPlayerPawn(uint64_t a, std::string &nick) {
+              std::string cn = ClassNameOf(a);
+              if (cn.empty()) return false;
+              if (cn.find("Pawn") == std::string::npos && cn.find("Character") == std::string::npos) return false;
+              if (cn.find("Default") != std::string::npos) return false;
+              if (cn.find("Camera") != std::string::npos) return false;
+              for (int32_t s : kPSOffs) {
+                  uint64_t ps = 0;
+                  if (!RdT(a + s, ps) || !IsPtr(ps) || !InHeap(ps)) continue;
+                  for (int32_t nn : kNameOffs) {
+                      std::string n = FString(ps + nn);
+                      if (!NameOk(n)) continue;
+                      nick = n;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static bool FindLocalPC(uint64_t w, int32_t *go, int32_t *lso, int32_t *pco, uint64_t *pcOut) {
+              for (int32_t g : kGIOffs) {
+                  uint64_t gi = 0;
+                  if (!RdT(w + g, gi) || !IsPtr(gi) || !InHeap(gi)) continue;
+                  for (int32_t l : kLpsOffs) {
+                      uint64_t lps = 0;
+                      int32_t n = 0;
+                      if (!RdT(gi + l, lps) || !IsPtr(lps) || !InHeap(lps)) continue;
+                      if (!RdT(lps + 8, n) || n <= 0 || n > 4) continue;
+                      uint64_t pl = 0;
+                      if (!RdT(lps, pl) || !IsPtr(pl) || !InHeap(pl)) continue;
+                      for (int32_t p : kPCOffs) {
+                          uint64_t pc = 0, c = 0;
+                          if (!RdT(pl + p, pc) || !IsPtr(pc) || !InHeap(pc)) continue;
+                          if (!RdT(pc + 0x10, c) || !IsPtr(c)) continue;
+                          *go = g; *lso = l; *pco = p; *pcOut = pc;
+                          return true;
+                      }
+                  }
+              }
+              return false;
+          }
+
+          static bool FindCamCache(uint64_t cm, int32_t *out) {
+              if (gCamCache) {
+                  Vec3 l{}; Rot r{}; float f = 0.f;
+                  int32_t c = gCamCache;
+                  if (RdT(cm + c + 0x10, l) && RdT(cm + c + 0x10 + 12, r) &&
+                      RdT(cm + c + 0x10 + 24, f) && f >= 30.f && f <= 130.f &&
+                      VecOk(l) && RotOk(r)) { *out = c; return true; }
+              }
+              for (int32_t c = 0x300; c <= 0x520; c += 8) {
+                  Vec3 l{}; Rot r{}; float f = 0.f;
+                  if (!RdT(cm + c + 0x10, l) || !RdT(cm + c + 0x10 + 12, r) ||
+                      !RdT(cm + c + 0x10 + 24, f)) continue;
+                  if (f < 30.f || f > 130.f) continue;
+                  if (!VecOk(l) || !RotOk(r)) continue;
+                  *out = c;
+                  return true;
+              }
+              return false;
+          }
+
+          static bool CameraFrom(uint64_t cm, Vec3 &loc, Rot &rot, float &fov) {
+              int32_t cache = 0;
+              if (!FindCamCache(cm, &cache)) return false;
+              gCamCache = cache;
+              uint64_t base = cm + (uint64_t)cache;
+              uint64_t ptr = 0;
+              bool havePtr = RdT(base, ptr) && IsPtr(ptr) && InHeap(ptr);
+              for (int pass = 0; pass < 2; pass++) {
+                  if (pass == 0 && !havePtr) continue;
+                  uint64_t entry = (pass == 0) ? ptr : base;
+                  for (int po : {0x10, 0x0, 0x20, 0x08}) {
+                      Vec3 l{}; Rot r{}; float f = 0.f;
+                      if (!RdT(entry + po, l) || !RdT(entry + po + 12, r) || !RdT(entry + po + 24, f)) continue;
+                      if (f < 30.f || f > 130.f) continue;
+                      if (!VecOk(l) || !RotOk(r)) continue;
+                      loc = l; rot = r; fov = f;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static bool FindCameraManager(uint64_t pc, int32_t *out) {
+              if (gCamOff) {
+                  uint64_t cm = 0;
+                  Vec3 l{}; Rot r{}; float f = 0.f;
+                  if (RdT(pc + gCamOff, cm) && IsPtr(cm) && InHeap(cm) &&
+                      CameraFrom(cm, l, r, f)) { *out = gCamOff; return true; }
+              }
+              for (int32_t o = 0x180; o <= 0x800; o += 8) {
+                  uint64_t cm = 0;
+                  if (!RdT(pc + o, cm) || !IsPtr(cm) || !InHeap(cm)) continue;
+                  Vec3 l{}; Rot r{}; float f = 0.f;
+                  if (!CameraFrom(cm, l, r, f)) continue;
+                  *out = o;
+                  return true;
+              }
+              return false;
+          }
+
+          static bool CameraAt(uint64_t pc, int32_t off, Vec3 &loc, Rot &rot, float &fov) {
+              uint64_t cm = 0;
+              if (!off) return false;
+              if (!RdT(pc + off, cm) || !IsPtr(cm) || !InHeap(cm)) return false;
+              return CameraFrom(cm, loc, rot, fov);
+          }
+
+          static bool FindRotOff(uint64_t pc, int32_t *out, Rot &r) {
+              if (gRotOff && RdT(pc + gRotOff, r) && RotOk(r)) { *out = gRotOff; return true; }
+              for (int32_t o = 0x180; o <= 0x800; o += 4) {
+                  Rot t{};
+                  if (!RdT(pc + o, t) || !RotOk(t)) continue;
+                  *out = o; r = t;
+                  return true;
+              }
+              return false;
+          }
+
+          static bool ReadRotAt(uint64_t pc, int32_t off, Rot &r) {
+              if (!off) return false;
+              if (!RdT(pc + off, r) || !RotOk(r)) return false;
+              return true;
+          }
+
+          static bool FindPawnOffRange(uint64_t pc, const PosRef &p, const Vec3 &ref,
+                                       bool haveRef, int32_t *out) {
+              if (gPawnOff) {
+                  uint64_t pawn = 0;
+                  Vec3 v{};
+                  std::string nick;
+                  if (RdT(pc + gPawnOff, pawn) && IsPtr(pawn) && InHeap(pawn) &&
+                      IsPlayerPawn(pawn, nick) && ReadPos(pawn, p, v)) { *out = gPawnOff; return true; }
+              }
+              for (int pass = 0; pass < 2; pass++) {
+                  float best = 1e9f;
+                  int32_t pick = 0;
+                  for (int32_t o = 0x180; o <= 0x800; o += 8) {
+                      uint64_t pawn = 0;
+                      if (!RdT(pc + o, pawn) || !IsPtr(pawn) || !InHeap(pawn)) continue;
+                      if (pass == 0) {
+                          std::string nick;
+                          if (!IsPlayerPawn(pawn, nick)) continue;
+                      }
+                      Vec3 v{};
+                      if (!ReadPos(pawn, p, v)) continue;
+                      if (!haveRef) { *out = o; return true; }
+                      float d = (v - ref).Len();
+                      if (d < best) { best = d; pick = o; }
+                  }
+                  if (pick && best <= 30000.f) { *out = pick; return true; }
+              }
+              return false;
+          }
+
+          static bool FindNameOffsets(uint64_t pawn, int32_t *so, int32_t *no) {
+              for (int32_t s : kPSOffs) {
+                  uint64_t ps = 0;
+                  if (!RdT(pawn + s, ps) || !IsPtr(ps) || !InHeap(ps)) continue;
+                  for (int32_t nn : kNameOffs) {
+                      if (!NameOk(FString(ps + nn))) continue;
+                      *so = s; *no = nn;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static PosRef PickPos(uint64_t arr, int32_t n, const Vec3 &cam, bool haveCam, Vec3 &center, bool &ok) {
+              ok = false;
+              PosRef best = gPos;
+              int bestScore = -1000000;
+              center = cam;
+              const int ctwN = (int)(sizeof(kCtwOffs) / sizeof(int32_t));
+              const int locN = (int)(sizeof(kLocOffs) / sizeof(int32_t));
+              for (int32_t ro : kRootOffs) {
+                  for (int mode = 0; mode < 2; mode++) {
+                      int cnt = mode ? ctwN : locN;
+                      for (int li = 0; li < cnt; li++) {
+                          PosRef p;
+                          p.root = ro;
+                          p.mode = mode;
+                          p.loc = mode ? 0 : kLocOffs[li];
+                          p.ctw = mode ? kCtwOffs[li] : 0;
+
+                          Vec3 mn{1e9f, 1e9f, 1e9f};
+                          Vec3 mx{-1e9f, -1e9f, -1e9f};
+                          int valid = 0, nearCam = 0;
+                          for (int k = 0; k < 12; k++) {
+                              int64_t i = (int64_t)n * (k + 1) / 13;
+                              uint64_t a = 0;
+                              if (!RdT(arr + (uint64_t)i * 8, a) || !IsPtr(a) || !InHeap(a)) continue;
+                              Vec3 v{};
+                              if (!ReadPos(a, p, v)) continue;
+                              valid++;
+                              if (v.x < mn.x) mn.x = v.x;
+                              if (v.y < mn.y) mn.y = v.y;
+                              if (v.z < mn.z) mn.z = v.z;
+                              if (v.x > mx.x) mx.x = v.x;
+                              if (v.y > mx.y) mx.y = v.y;
+                              if (v.z > mx.z) mx.z = v.z;
+                              if (haveCam && (v - cam).Len() < 25000.f) nearCam++;
+                          }
+                          if (valid < 4) continue;
+                          float diag = (mx - mn).Len();
+                          if (diag > 250000.f) continue;
+                          if (haveCam) {
+                              if (nearCam < 2) continue;
+                              if (cam.x < mn.x - 8000.f || cam.x > mx.x + 8000.f) continue;
+                              if (cam.y < mn.y - 8000.f || cam.y > mx.y + 8000.f) continue;
+                          }
+                          int score = valid * 10 + nearCam * 25 - (int)(diag / 200.f);
+                          if (score > bestScore) {
+                              bestScore = score;
+                              best = p;
+                              center.x = (mn.x + mx.x) * 0.5f;
+                              center.y = (mn.y + mx.y) * 0.5f;
+                              center.z = (mn.z + mx.z) * 0.5f;
+                              ok = true;
+                          }
+                      }
+                  }
+              }
+              return best;
+          }
+
+          static bool SampleCenter(uint64_t arr, int32_t n, const PosRef &p, Vec3 &c) {
+              float sx = 0, sy = 0, sz = 0;
+              int got = 0;
+              for (int k = 0; k < 16 && got < 12; k++) {
+                  int64_t i = (int64_t)n * (k + 1) / 17;
+                  uint64_t a = 0;
+                  if (!RdT(arr + (uint64_t)i * 8, a) || !IsPtr(a) || !InHeap(a)) continue;
+                  Vec3 v{};
+                  if (!ReadPos(a, p, v)) continue;
+                  sx += v.x; sy += v.y; sz += v.z;
+                  got++;
+              }
+              if (!got) return false;
+              c.x = sx / got; c.y = sy / got; c.z = sz / got + 200.f;
+              return true;
+          }
+
+          static int CollectPawns(uint64_t world, const PosRef &p, bool requireName,
+                                  std::vector<uint64_t> &out, uint64_t self) {
+              uint64_t lvl = 0;
+              if (!ReadLevel(world, lvl)) return 0;
+              uint64_t arr = 0;
+              int32_t n = 0, mx = 0;
+              if (!RdT(lvl + gArrOff, arr) || !IsPtr(arr) || !InHeap(arr)) return 0;
+              if (!RdT(lvl + gArrOff + 8, n) || n <= 0 || n > 400000) return 0;
+              if (!RdT(lvl + gArrOff + 12, mx) || mx < n) return 0;
+              int found = 0;
+              for (int32_t i = 0; i < n && found < 300; i++) {
+                  uint64_t a = 0;
+                  if (!RdT(arr + (uint64_t)i * 8, a) || !IsPtr(a) || !InHeap(a)) continue;
+                  if (a == self) continue;
+                  std::string nick;
+                  if (requireName && !IsPlayerPawn(a, nick)) continue;
+                  Vec3 v{};
+                  if (!ReadPos(a, p, v)) continue;
+                  out.push_back(a);
+                  found++;
+              }
+              return found;
+          }
+
+          static bool W2S(const Vec3 &w, const Vec3 &cam, const Rot &r, float fov,
+                          float sw, float sh, CGPoint &out) {
+              Vec3 d = w - cam;
+              const float D = (float)M_PI / 180.f;
+              float sp = sinf(r.Pitch * D), cp = cosf(r.Pitch * D);
+              float sy = sinf(r.Yaw * D),   cy = cosf(r.Yaw * D);
+              float sr = sinf(r.Roll * D),  cr = cosf(r.Roll * D);
+              Vec3 fwd{cp * cy, cp * sy, sp};
+              Vec3 right{sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp};
+              Vec3 up{-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp};
+              float x = d.Dot(right), y = d.Dot(up), z = d.Dot(fwd);
+              if (z < 1.f || z > 40000.f) return false;
+              float f = (sw * 0.5f) / tanf(fov * 0.5f * D);
+              out = CGPointMake(sw * 0.5f + (x / z) * f, sh * 0.5f - (y / z) * f);
+              return true;
+          }
+
+          static bool Structural(uint64_t w, Cand &c) {
+              if (!IsPtr(w) || (w & 0xF)) return false;
+              gStatPtr++;
+              if (gRequireVt) {
+                  uint64_t vt = 0;
+                  if (!RdT(w, vt) || !InRange(gImgRo, vt)) return false;
+              }
+              gStatVt++;
+              uint64_t cls = 0, meta = 0;
+              if (!RdT(w + 0x10, cls) || !IsPtr(cls) || !InHeap(cls)) return false;
+              if (!RdT(cls + 0x10, meta) || !IsPtr(meta) || !InHeap(meta)) return false;
+              gStatCls++;
+              for (int32_t lo : kWorldLevelOffs) {
+                  uint64_t lvl = 0;
+                  bool wasArr = false;
+                  if (!GetLevel(w, lo, lvl, wasArr)) continue;
+                  gStatLvl++;
+                  for (int32_t ao : kLevelActorOffs) {
+                      uint64_t arr = 0;
+                      int32_t num = 0, mx = 0;
+                      if (!RdT(lvl + ao, arr) || !IsPtr(arr) || !InHeap(arr)) continue;
+                      if (!RdT(lvl + ao + 8, num) || num <= 0 || num > 400000) continue;
+                      if (!RdT(lvl + ao + 12, mx) || mx < num) continue;
+                      gStatArr++;
+                      if (SampleActors(arr, num) < 1) continue;
+                      gStatActor++;
+                      c.world = w; c.lvl = lo; c.arr = ao; c.count = num; c.lvlArr = wasArr;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static bool ProbeChain() {
+              uint64_t lvl = 0, arr = 0, gi = 0, lps = 0, pl = 0, pc = 0;
+              int32_t n = 0;
+              if (!ReadLevel(gWorld, lvl)) { Flog("chain: level"); return false; }
+              if (!RdT(lvl + gArrOff, arr) || !IsPtr(arr)) { Flog("chain: actors"); return false; }
+              if (!RdT(lvl + gArrOff + 8, n) || n <= 0) { Flog("chain: count"); return false; }
+              if (!RdT(gWorld + gGIOff, gi) || !IsPtr(gi)) { Flog("chain: gi 0x%X", gGIOff); return false; }
+              if (!RdT(gi + gLpsOff, lps) || !IsPtr(lps)) { Flog("chain: lps 0x%X", gLpsOff); return false; }
+              if (!RdT(lps, pl) || !IsPtr(pl)) { Flog("chain: pl"); return false; }
+              if (!RdT(pl + gPCOff, pc) || !IsPtr(pc)) { Flog("chain: pc 0x%X", gPCOff); return false; }
+              return true;
+          }
+
+          static bool FullValidate(const Cand &c) {
+              int32_t go = 0, lso = 0, pco = 0;
+              uint64_t pc = 0;
+              if (!FindLocalPC(c.world, &go, &lso, &pco, &pc)) { Flog("walidacja: brak PC"); return false; }
+
+              gWorld = c.world; gActorCount = c.count;
+              gLvlOff = c.lvl; gArrOff = c.arr; gLvlArr = c.lvlArr;
+              gGIOff = go; gLpsOff = lso; gPCOff = pco;
+
+              if (!ProbeChain()) return false;
+
+              uint64_t lvl = 0, arr = 0;
+              int32_t n = 0;
+              if (!ReadLevel(c.world, lvl)) return false;
+              if (!RdT(lvl + c.arr, arr) || !IsPtr(arr)) return false;
+              if (!RdT(lvl + c.arr + 8, n) || n <= 0) return false;
+
+              int32_t camOff = 0;
+              Vec3 cam{}; Rot camRot{}; float camFov = 90.f;
+              bool haveCam = FindCameraManager(pc, &camOff) && CameraAt(pc, camOff, cam, camRot, camFov);
+              if (haveCam) Flog("kamera 0x%X fov %.0f", camOff, camFov);
+              else Flog("brak kamery");
+
+              Vec3 center{};
+              bool posOk = false;
+              PosRef p = PickPos(arr, n, cam, haveCam, center, posOk);
+              if (!posOk) { Flog("walidacja: brak offsetu pozycji"); return false; }
+
+              if (haveCam && (cam - center).Len() > 30000.f) {
+                  Flog("walidacja: kamera poza chmura");
+                  haveCam = false;
+              }
+
+              int32_t po = 0;
+              bool havePawn = FindPawnOffRange(pc, p, center, true, &po);
+              if (!haveCam && !havePawn) { Flog("walidacja: brak kamery i pawna"); return false; }
+
+              uint64_t self = 0;
+              if (havePawn) {
+                  RdT(pc + po, self);
+                  if (self) FindMeshOffsets(self);
+              }
+
+              std::vector<uint64_t> list;
+              bool named = gHaveNames;
+              int got = CollectPawns(c.world, p, named, list, self);
+              if (got == 0) { list.clear(); named = false; got = CollectPawns(c.world, p, false, list, self); }
+              if (got == 0) { Flog("walidacja: pusta tablica aktorow"); return false; }
+
+              int near = 0;
+              for (uint64_t a : list) {
+                  Vec3 v{};
+                  if (ReadPos(a, p, v) && (v - center).Len() < 40000.f) near++;
+              }
+              if (near < 1) { Flog("walidacja: brak celow w okolicy"); return false; }
+
+              gPos = p;
+              if (havePawn) gPawnOff = po;
+              if (haveCam) gCamOff = camOff;
+              {
+                  int32_t ro = 0;
+                  Rot rr{};
+                  if (FindRotOff(pc, &ro, rr)) gRotOff = ro;
+              }
+              if (named) {
+                  int32_t so = 0, no = 0;
+                  if (self && FindNameOffsets(self, &so, &no)) { gPSOff = so; gNameOff = no; }
+              }
+              gHaveNames = named;
+              gReady = true;
+
+              Flog("PRZYJETY swiat 0x%llX aktorzy %d celow %d bliskich %d lvl 0x%X(arr %d) arr 0x%X gi 0x%X lps 0x%X pc 0x%X cam 0x%X pawn 0x%X rot 0x%X root 0x%X pos %d/0x%X/0x%X",
+                   c.world, c.count, got, near, c.lvl, (int)c.lvlArr, c.arr, go, lso, pco,
+                   camOff, po, gRotOff, p.root, (int)p.mode, p.loc, p.ctw);
+              return true;
+          }
+
+          static bool TryCandidate(uint64_t v) {
+              Cand c;
+              if (!Structural(v, c)) return false;
+              { std::lock_guard<std::mutex> lk(gTriedLock);
+                if (gTried.size() < 512) {
+                    for (uint64_t t : gTried) if (t == c.world) return false;
+                    gTried.push_back(c.world);
+                }
+              }
+              if (!FullValidate(c)) return false;
+              gHit = true;
+              return true;
+          }
+
+          static void ScanSlice(uint64_t lo, uint64_t hi) {
+              std::vector<uint8_t> buf(CHUNK_SZ);
+              std::vector<uint64_t> batch;
+              batch.reserve(8192);
+              uint64_t p = (lo + 7) & ~7ULL;
+              uint32_t n = 0;
+              while (p + 8 <= hi) {
+                  if (gHit || gStop) return;
+                  if (gPhaseBytes.load() > gPhaseLimit) return;
+                  if (OutOfTime()) return;
+                  size_t want = (size_t)std::min<uint64_t>(CHUNK_SZ, hi - p) & ~7ULL;
+                  if (!want) break;
+                  if (!Rd(p, buf.data(), want)) {
+                      size_t small = std::min<size_t>(want, 0x8000);
+                      if (!Rd(p, buf.data(), small)) { p += 0x8000; gPhaseBytes += 0x8000; continue; }
+                      want = small & ~7ULL;
+                  }
+                  gPhaseBytes += want;
+                  batch.clear();
+                  for (size_t o = 0; o + 8 <= want; o += 8) {
+                      uint64_t v;
+                      memcpy(&v, buf.data() + o, 8);
+                      if (!IsPtr(v) || (v & 0xF)) continue;
+                      if (!InHeap(v)) continue;
+                      batch.push_back(v);
+                  }
+                  std::sort(batch.begin(), batch.end());
+                  batch.erase(std::unique(batch.begin(), batch.end()), batch.end());
+                  for (uint64_t v : batch) {
+                      if (TryCandidate(v)) return;
+                      if (gHit || gStop) return;
+                  }
+                  p += want;
+                  if (!(++n & 3)) usleep(200);
+              }
+          }
+
+          static void ScanRegion(uint64_t lo, uint64_t hi) {
+              if (hi <= lo + 0x40000 || gThreads < 2) { ScanSlice(lo, hi); return; }
+              int T = (int)std::min<uint64_t>((uint64_t)gThreads, (hi - lo) / 0x20000);
+              if (T < 2) { ScanSlice(lo, hi); return; }
+              uint64_t span = (((hi - lo) / (uint64_t)T) + 0xFFFFULL) & ~0xFFFFULL;
+              std::vector<std::thread> th;
+              th.reserve((size_t)T);
+              for (int i = 0; i < T; i++) {
+                  uint64_t a = lo + (uint64_t)i * span;
+                  if (a >= hi) break;
+                  uint64_t b = std::min<uint64_t>(a + span, hi);
+                  th.emplace_back([a, b] { ScanSlice(a, b); });
+              }
+              for (auto &t : th) t.join();
+          }
+
+          static void ResetStats() {
+              gStatPtr = 0; gStatVt = 0; gStatCls = 0;
+              gStatLvl = 0; gStatArr = 0; gStatActor = 0;
+          }
+
+          static void PrintStats(const char *name) {
+              Flog("staty %s: ptr %llu vt %llu cls %llu lvl %llu arr %llu actor %llu | %.0f MB",
+                   name, (unsigned long long)gStatPtr.load(), (unsigned long long)gStatVt.load(),
+                   (unsigned long long)gStatCls.load(), (unsigned long long)gStatLvl.load(),
+                   (unsigned long long)gStatArr.load(), (unsigned long long)gStatActor.load(),
+                   (double)(gPhaseBytes.load() >> 20));
+          }
+
+          static bool Pass(const char *name, std::vector<Region> &list, size_t lim, int sec) {
+              if (list.empty()) return false;
+              Log(std::string("skan ") + name + "...");
+              ResetStats();
+              gPhaseBytes = 0;
+              gPhaseLimit = lim;
+              gDeadlineNs = std::chrono::steady_clock::now().time_since_epoch().count() +
+                            (int64_t)sec * 1000000000LL;
+              for (auto &r : list) {
+                  if (gHit || gStop) break;
+                  if (OutOfTime() || gPhaseBytes.load() > gPhaseLimit) break;
+                  ScanRegion(r.first, r.second);
+              }
+              PrintStats(name);
+              return gHit;
+          }
+
+          static bool FindWorld() {
+              BuildHeapMap();
+              if (gHeap.empty()) Flog("UWAGA: pusta mapa sterty");
+
+              gHaveNames = FindGNames();
+
+              gRequireVt = true;
+              if (Pass("bss", gBss, 1200u << 20, 60)) return true;
+              if (Pass("data", gData, 1800u << 20, 120)) return true;
+              if (Pass("ro", gRo, 1500u << 20, 80)) return true;
+
+              Flog("tier 2: bez filtra vtable");
+              gRequireVt = false;
+              gTried.clear();
+              if (Pass("bss2", gBss, 800u << 20, 60)) return true;
+              if (Pass("data2", gData, 1200u << 20, 90)) return true;
+              return false;
+          }
+
+          static bool InitInner() {
+              if (gBusy.exchange(true)) return gReady;
+              gReady = false;
+              gStop = false;
+              gHit = false;
+              Flog("--- init (iPhone, cel 12.61.0_1798132097 EZFN, build 21) ---");
+
+              @autoreleasepool {
+                  NSString *ver = [[NSBundle mainBundle] infoDictionary][@"CFBundleVersion"];
+                  NSString *sv = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"];
+                  Flog("wersja gry: %s (%s) - oczekiwana %s",
+                       ver.UTF8String ?: "?", sv.UTF8String ?: "?", kBuild.UTF8String);
+                  if (ver && ![ver containsString:@"1798132097"] && ![sv containsString:@"12.61"]) {
+                      Flog("UWAGA: wersja inna niz 12.61.0_1798132097 - offsety moga nie pasowac");
+                  }
+              }
+
+              gBss.clear(); gData.clear(); gRo.clear(); gImgRo.clear();
+              { std::lock_guard<std::mutex> lk(gLock); gPawns.clear(); }
+              { std::lock_guard<std::mutex> lk(gBoxLock); gBoxes.clear(); }
+              { std::lock_guard<std::mutex> lk(gTriedLock); gTried.clear(); }
+              gWorld = 0; gActorCount = 0;
+              gPawnOff = 0x3A8; gCamOff = 0x3D8; gRotOff = 0x288;
+              gMeshOff = 0x2D0; gBoneOff = 0; gCtwOff = 0x1C0;
+              gNamePool = 0;
+
+              gThreads = (int)[[NSProcessInfo processInfo] activeProcessorCount];
+              if (gThreads > 3) gThreads = 3;
+              if (gThreads < 1) gThreads = 1;
+              Flog("watki skanu: %d", gThreads);
+
+              struct Rel { ~Rel() { gBusy = false; } } rel;
+
+              uint32_t idx = 0;
+              uint64_t base = Image(&idx);
+              if (!base) { Log("brak obrazu gry"); return false; }
+
+              Segments(base, idx);
+              if (gBss.empty() && gData.empty() && gRo.empty()) { Log("brak regionow DATA"); return false; }
+
+              Log("szukam swiata...");
+              if (!FindWorld()) { Log("GWorld nie znalezione"); return false; }
+              if (gStop) { Log("przerwane"); return false; }
+
+              Log("gotowe");
+              return true;
+          }
+
+          static bool Init() { @autoreleasepool { return InitInner(); } }
+
+          static bool Ready() { return gReady.load(); }
+
+          static std::string Status() {
+              std::lock_guard<std::mutex> lk(gLock);
+              return std::string(gStatus);
+          }
+
+          static void SetPawns(std::vector<uint64_t> &&v) {
+              std::lock_guard<std::mutex> lk(gLock);
+              gPawns.swap(v);
+          }
+
+          static void GetPawns(std::vector<uint64_t> &out) {
+              std::lock_guard<std::mutex> lk(gLock);
+              out = gPawns;
+          }
+
+          static void Diag() {
+              @autoreleasepool {
+                  Flog("=== DIAG (iPhone 12.61.0_1798132097, build 21) ===");
+                  Flog("ready %d world 0x%llX aktorzy %d", (int)gReady, gWorld, gActorCount);
+                  Flog("chain: lvl 0x%X arr 0x%X gi 0x%X lps 0x%X pc 0x%X lvlArr %d",
+                       gLvlOff, gArrOff, gGIOff, gLpsOff, gPCOff, (int)gLvlArr);
+                  Flog("self: cam 0x%X pawn 0x%X rot 0x%X root 0x%X pos %d/0x%X/0x%X ps 0x%X name 0x%X",
+                       gCamOff, gPawnOff, gRotOff, gPos.root, (int)gPos.mode, gPos.loc, gPos.ctw,
+                       gPSOff, gNameOff);
+                  Flog("hitbox: mesh 0x%X bones 0x%X ctw 0x%X names %d", gMeshOff, gBoneOff, gCtwOff, (int)gHaveNames);
+                  Flog("aim: auto %d hold %d touch %d pauza %d magic %d hitbox %d norecoil %d fov %d",
+                       (int)gAimOn, (int)gAimHold, (int)gTouching, (int)gPauseOnTouch,
+                       (int)gMagic, (int)gHitbox, (int)gNoRecoil, gAimFov.load());
+                  Flog("regiony bss:%zu data:%zu ro:%zu sterta:%zu", gBss.size(), gData.size(), gRo.size(), gHeap.size());
+                  Log("diag zapisany");
+              }
+          }
+
+          static float NormYaw(float y) {
+              while (y > 180.f) y -= 360.f;
+              while (y < -180.f) y += 360.f;
+              return y;
+          }
+
+          static void AimStep(uint64_t pc, const Vec3 &cam, const Rot &cur,
+                              const std::vector<uint64_t> &pawns, uint64_t me) {
+              if (!gRotOff || !pc) return;
+              if (gPauseOnTouch && gTouching && !gAimHold) return;
+
+              float fovLim = (float)gAimFov.load();
+              if (gMagic) fovLim += 25.f;
+
+              float best = 1e9f;
+              Vec3 bestPt{};
+              bool found = false;
+
+              for (uint64_t a : pawns) {
+                  if (a == me) continue;
+                  Vec3 feet{};
+                  if (!ReadPos(a, gPos, feet)) continue;
+                  Vec3 pt{};
+                  if (!TargetPoint(a, feet, pt)) continue;
+                  Vec3 d = pt - cam;
+                  if (d.Len() < 30.f) continue;
+                  float flat = sqrtf(d.x * d.x + d.y * d.y);
+                  float yaw = atan2f(d.y, d.x) * 57.29578f;
+                  float pitch = atan2f(d.z, flat) * 57.29578f;
+                  float dy = NormYaw(yaw - cur.Yaw);
+                  float ang = sqrtf(dy * dy + (pitch - cur.Pitch) * (pitch - cur.Pitch));
+                  if (ang > fovLim) continue;
+                  if (ang < best) { best = ang; bestPt = pt; found = true; }
+              }
+              if (!found) return;
+
+              Vec3 d = bestPt - cam;
+              float flat = sqrtf(d.x * d.x + d.y * d.y);
+              Rot t{};
+              t.Pitch = atan2f(d.z, flat) * 57.29578f;
+              t.Yaw = atan2f(d.y, d.x) * 57.29578f;
+              t.Roll = 0.f;
+
+              float s = gMagic ? 1.f : gAimSmooth;
+              if (gAimHold) s = fmaxf(s, 0.7f);
+              if (gNoRecoil) s = fmaxf(s, 0.85f);
+
+              Rot o{};
+              o.Pitch = cur.Pitch + (t.Pitch - cur.Pitch) * s;
+              o.Yaw = NormYaw(cur.Yaw + NormYaw(t.Yaw - cur.Yaw) * s);
+              o.Roll = 0.f;
+              if (!Finite(o.Pitch) || !Finite(o.Yaw)) return;
+              if (o.Pitch > 89.f) o.Pitch = 89.f;
+              if (o.Pitch < -89.f) o.Pitch = -89.f;
+              Wr(pc + gRotOff, &o, sizeof o);
+          }
+
+          static void RebuildPawns() {
+              if (gPawnBusy.exchange(true)) return;
+              std::vector<uint64_t> out;
+              do {
+                  if (!gReady) break;
+                  uint64_t world = gWorld;
+                  uint64_t lvl = 0, arr = 0, pc = 0, self = 0;
+                  int32_t n = 0;
+                  if (!ReadLevel(world, lvl)) break;
+                  if (!RdT(lvl + gArrOff, arr) || !IsPtr(arr)) break;
+                  if (!RdT(lvl + gArrOff + 8, n) || n <= 0 || n > 400000) break;
+
+                  uint64_t gi = 0, lps = 0, pl = 0;
+                  if (!RdT(world + gGIOff, gi) || !IsPtr(gi)) break;
+                  if (!RdT(gi + gLpsOff, lps) || !IsPtr(lps)) break;
+                  if (!RdT(lps, pl) || !IsPtr(pl)) break;
+                  if (!RdT(pl + gPCOff, pc) || !IsPtr(pc)) break;
+
+                  Vec3 cam{}; Rot cr{}; float f = 90.f;
+                  bool haveCam = CameraAt(pc, gCamOff, cam, cr, f);
+                  if (!haveCam) {
+                      int32_t co = 0;
+                      if (FindCameraManager(pc, &co) && CameraAt(pc, co, cam, cr, f)) {
+                          gCamOff = co;
+                          haveCam = true;
+                      }
+                  }
+
+                  Vec3 center{};
+                  bool posOk = false;
+                  PosRef p = gPos;
+                  if ((gRebuildN++ % 3) == 0 || !gRotOff) {
+                      p = PickPos(arr, n, cam, haveCam, center, posOk);
+                      if (posOk) gPos = p;
+                      else { p = gPos; posOk = true; }
+                  } else {
+                      Vec3 t{};
+                      posOk = haveCam;
+                      center = cam;
+                      if (!ReadPos(self, gPos, t)) posOk = haveCam;
+                  }
+
+                  int32_t po = 0;
+                  if (FindPawnOffRange(pc, p, center, posOk, &po)) {
+                      gPawnOff = po;
+                      RdT(pc + po, self);
+                      if (self && !gBoneOff) FindMeshOffsets(self);
+                  }
+
+                  int got = CollectPawns(world, p, gHaveNames, out, self);
+                  if (got == 0 && gHaveNames) {
+                      out.clear();
+                      got = CollectPawns(world, p, false, out, self);
+                  }
+              } while (0);
+              SetPawns(std::move(out));
+              gPawnBusy = false;
+          }
+
+          static void ComputeFrame() {
+              if (!gReady || gBusy) return;
+              if (gFrameBusy.exchange(true)) return;
+              struct Guard { ~Guard() { gFrameBusy = false; } } guard;
+
+              const bool esp = gEspOn;
+              const bool aim = gAimOn || gAimHold;
+              if (!esp && !aim) {
+                  std::lock_guard<std::mutex> lk(gBoxLock);
+                  gBoxes.clear();
+                  return;
+              }
+
+              uint64_t world = gWorld;
+              uint64_t lvl = 0;
+              if (!ReadLevel(world, lvl)) return;
+
+              uint64_t arr = 0;
+              int32_t n = 0;
+              if (!RdT(lvl + gArrOff, arr) || !IsPtr(arr)) return;
+              if (!RdT(lvl + gArrOff + 8, n) || n <= 0 || n > 400000) return;
+
+              uint64_t gi = 0, lps = 0, pl = 0, pc = 0, me = 0;
+              if (!RdT(world + gGIOff, gi) || !IsPtr(gi)) return;
+              if (!RdT(gi + gLpsOff, lps) || !IsPtr(lps)) return;
+              if (!RdT(lps, pl) || !IsPtr(pl)) return;
+              if (!RdT(pl + gPCOff, pc) || !IsPtr(pc)) return;
+              if (gPawnOff) RdT(pc + gPawnOff, me);
+
+              Vec3 mePos{};
+              bool haveMe = (me > MINP) && ReadPos(me, gPos, mePos);
+
+              Vec3 camLoc{}; Rot camRot{}; float fov = 90.f;
+              bool haveCam = false;
+
+              Vec3 cl{}; Rot cr{}; float cf = 90.f;
+              if (CameraAt(pc, gCamOff, cl, cr, cf)) {
+                  bool ok = true;
+                  if (haveMe) ok = (cl - mePos).Len() < 1500.f;
+                  if (ok) { camLoc = cl; camRot = cr; fov = cf; haveCam = true; }
+              }
+
+              if (!haveCam) {
+                  Rot rr{};
+                  bool haveRot = ReadRotAt(pc, gRotOff, rr);
+                  if (!haveRot) {
+                      int32_t ro = 0;
+                      Rot t{};
+                      if (FindRotOff(pc, &ro, t)) { gRotOff = ro; rr = t; haveRot = true; }
+                  }
+                  if (haveRot) {
+                      Vec3 base{};
+                      bool haveBase = false;
+                      if (haveMe) { base = mePos; haveBase = true; }
+                      else {
+                          uint64_t a2 = 0;
+                          int32_t n2 = 0;
+                          if (RdT(lvl + gArrOff, a2) && RdT(lvl + gArrOff + 8, n2) && n2 > 0)
+                              haveBase = SampleCenter(a2, n2, gPos, base);
+                      }
+                      if (haveBase) {
+                          camLoc = base;
+                          camLoc.z += 60.f;
+                          camRot = rr;
+                          haveCam = true;
+                      }
+                  }
+              }
+              if (!haveCam || !VecOk(camLoc)) {
+                  std::lock_guard<std::mutex> lk(gBoxLock);
+                  gBoxes.clear();
+                  return;
+              }
+
+              if (--gFrameTick <= 0) { gFrameTick = 90; RebuildPawns(); }
+
+              std::vector<uint64_t> pawns;
+              GetPawns(pawns);
+
+              if (aim) AimStep(pc, camLoc, camRot, pawns, me);
+
+              if (!esp) {
+                  std::lock_guard<std::mutex> lk(gBoxLock);
+                  gBoxes.clear();
+                  return;
+              }
+
+              float sw = gScrW.load(), sh = gScrH.load();
+              if (sw < 10.f || sh < 10.f) return;
+
+              const bool wantText = gShowNames || gShowDist;
+
+              std::vector<Box> list;
+              list.reserve(64);
+
+              for (uint64_t a : pawns) {
+                  if (list.size() >= 60) break;
+                  if (a == me) continue;
+
+                  Vec3 feet{};
+                  if (!ReadPos(a, gPos, feet)) continue;
+
+                  float dist = (feet - camLoc).Len();
+                  if (dist < 20.f || dist > 40000.f) continue;
+
+                  Vec3 head{ feet.x, feet.y, feet.z + 170.f };
+                  CGPoint sf, shd;
+                  if (!W2S(feet, camLoc, camRot, fov, sw, sh, sf)) continue;
+                  if (!W2S(head, camLoc, camRot, fov, sw, sh, shd)) continue;
+                  float h = sf.y - shd.y;
+                  if (h < 3.f || h > sh * 3.f) continue;
+                  float w = h * 0.45f;
+
+                  std::string txt;
+                  if (wantText) {
+                      if (gShowNames) {
+                          std::string nm;
+                          uint64_t ps = 0;
+                          if (gPSOff && RdT(a + gPSOff, ps) && ps > MINP && InHeap(ps)) nm = FString(ps + gNameOff);
+                          if (!NameOk(nm)) nm = "gracz";
+                          txt = nm;
+                      }
+                      if (gShowDist) {
+                          if (!txt.empty()) txt += " ";
+                          txt += "[" + std::to_string((int)(dist / 100.f)) + "m]";
+                      }
+                  }
+
+                  list.push_back({(float)shd.x - w * 0.5f, (float)shd.y, w, h, txt});
+              }
+
+              if (list.empty()) {
+                  for (uint64_t a : pawns) {
+                      if (list.size() >= 25) break;
+                      if (a == me) continue;
+                      Vec3 feet{};
+                      if (!ReadPos(a, gPos, feet)) continue;
+                      CGPoint sf;
+                      if (!W2S(feet, camLoc, camRot, fov, sw, sh, sf)) continue;
+                      list.push_back({(float)sf.x - 2.f, (float)sf.y - 2.f, 4.f, 4.f, ""});
+                  }
+              }
+
+              if (pawns.empty()) {
+                  if (++gEmptyRebuilds >= 3 && gAutoRescans < 4) {
+                      gEmptyRebuilds = 0;
+                      gAutoRescans++;
+                      Log("brak celow, reskan...");
+                      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ Init(); });
+                  }
+              } else {
+                  gEmptyRebuilds = 0;
+                  gAutoRescans = 0;
+              }
+
+              std::lock_guard<std::mutex> lk(gBoxLock);
+              gBoxes = std::move(list);
+          }
+
+          }
+
+          static NSArray<UIColor *> *Palette() {
+              return @[[UIColor colorWithRed:0.2 green:1 blue:0.35 alpha:1],
+                       [UIColor colorWithRed:1 green:0.9 blue:0.1 alpha:1],
+                       [UIColor colorWithRed:0.1 green:0.85 blue:1 alpha:1],
+                       [UIColor colorWithRed:1 green:0.2 blue:0.9 alpha:1],
+                       [UIColor whiteColor]];
+          }
+
+          @interface PassthroughView : UIView
+          @end
+          @implementation PassthroughView
+          - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+              UIView *v = [super hitTest:p withEvent:e];
+              return v == self ? nil : v;
+          }
+          @end
+
+          @interface TouchWatch : UIGestureRecognizer <UIGestureRecognizerDelegate>
+          @end
+          @implementation TouchWatch
+          - (instancetype)init {
+              if ((self = [super init])) { self.delegate = self; self.cancelsTouchesInView = NO; }
+              return self;
+          }
+          - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+              shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
+          - (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+              [super touchesBegan:t withEvent:e]; gTouching = YES;
+          }
+          - (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+              [super touchesMoved:t withEvent:e]; gTouching = YES;
+          }
+          - (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+              [super touchesEnded:t withEvent:e]; gTouching = self.numberOfTouches > 0;
+          }
+          - (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+              [super touchesCancelled:t withEvent:e]; gTouching = NO;
+          }
+          @end
+
+          @interface ESPMenu : UIView
+          @property (nonatomic, copy) void (^onToggle)(BOOL on);
+          @property (nonatomic, copy) void (^onRescan)(void);
+          @property (nonatomic, copy) void (^onDiag)(void);
+          @property (nonatomic, copy) void (^onMinimize)(void);
+          @property (nonatomic, assign) BOOL names;
+          @property (nonatomic, assign) BOOL dists;
+          @property (nonatomic, assign) BOOL aim;
+          @property (nonatomic, assign) BOOL hitbox;
+          @property (nonatomic, assign) BOOL magic;
+          @property (nonatomic, assign) BOOL norecoil;
+          @property (nonatomic, assign) BOOL pause;
+          @property (nonatomic, strong) UIColor *tint;
+          - (void)setStatusText:(NSString *)s;
+          @end
+
+          @implementation ESPMenu {
+              UIButton *_bPower, *_bColor, *_bNames, *_bDist, *_bRescan, *_bDiag, *_bFold, *_bMin;
+              UIButton *_bAim, *_bHit, *_bMagic, *_bRecoil, *_bPause, *_bFovDn, *_bFovUp;
+              UILabel *_title, *_status, *_fovLabel;
+              BOOL _collapsed, _on;
+          }
+
+          - (instancetype)initWithFrame:(CGRect)f {
+              if ((self = [super initWithFrame:f])) {
+                  self.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.82];
+                  self.layer.cornerRadius = 14;
+                  self.layer.borderWidth = 1;
+                  self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+
+                  CGFloat w = f.size.width;
+
+                  _title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 110, 18)];
+                  _title.text = @"VENICE 12.61";
+                  _title.textColor = [UIColor whiteColor];
+                  _title.font = [UIFont boldSystemFontOfSize:10];
+                  [self addSubview:_title];
+
+                  _bMin = [UIButton buttonWithType:UIButtonTypeSystem];
+                  _bMin.frame = CGRectMake(w - 64, 5, 26, 24);
+                  [_bMin setTitle:@"•" forState:UIControlStateNormal];
+                  [_bMin setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                  _bMin.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+                  [_bMin addTarget:self action:@selector(minimize) forControlEvents:UIControlEventTouchUpInside];
+                  [self addSubview:_bMin];
+
+                  _bFold = [UIButton buttonWithType:UIButtonTypeSystem];
+                  _bFold.frame = CGRectMake(w - 34, 5, 26, 24);
+                  [_bFold setTitle:@"–" forState:UIControlStateNormal];
+                  [_bFold setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                  _bFold.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+                  [_bFold addTarget:self action:@selector(fold) forControlEvents:UIControlEventTouchUpInside];
+                  [self addSubview:_bFold];
+
+                  _bPower = [self btn:CGRectMake(10, 30, w - 20, 30) title:@"ESP: OFF" size:12];
+                  [_bPower addTarget:self action:@selector(power) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bColor = [self btn:CGRectMake(10, 64, w - 20, 26) title:@"KOLOR" size:11];
+                  [_bColor addTarget:self action:@selector(nextColor) forControlEvents:UIControlEventTouchUpInside];
+
+                  CGFloat half = (w - 24) / 2;
+                  _bNames = [self btn:CGRectMake(10, 94, half, 26) title:@"NICK" size:11];
+                  [_bNames addTarget:self action:@selector(toggleNames) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bDist = [self btn:CGRectMake(14 + half, 94, half, 26) title:@"DYST" size:11];
+                  [_bDist addTarget:self action:@selector(toggleDist) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bAim = [self btn:CGRectMake(10, 126, w - 20, 30) title:@"AIM AUTO: OFF" size:11];
+                  [_bAim addTarget:self action:@selector(toggleAim) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bHit = [self btn:CGRectMake(10, 160, half, 26) title:@"HITBOX" size:11];
+                  [_bHit addTarget:self action:@selector(toggleHitbox) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bMagic = [self btn:CGRectMake(14 + half, 160, half, 26) title:@"MAGIC" size:11];
+                  [_bMagic addTarget:self action:@selector(toggleMagic) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bRecoil = [self btn:CGRectMake(10, 190, w - 20, 26) title:@"NO RECOIL" size:11];
+                  [_bRecoil addTarget:self action:@selector(toggleRecoil) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bFovDn = [self btn:CGRectMake(10, 220, 34, 26) title:@"-" size:14];
+                  [_bFovDn addTarget:self action:@selector(fovDown) forControlEvents:UIControlEventTouchUpInside];
+
+                  _fovLabel = [[UILabel alloc] initWithFrame:CGRectMake(46, 220, w - 92, 26)];
+                  _fovLabel.text = @"FOV 45";
+                  _fovLabel.textColor = [UIColor whiteColor];
+                  _fovLabel.font = [UIFont boldSystemFontOfSize:11];
+                  _fovLabel.textAlignment = NSTextAlignmentCenter;
+                  [self addSubview:_fovLabel];
+
+                  _bFovUp = [self btn:CGRectMake(w - 44, 220, 34, 26) title:@"+" size:14];
+                  [_bFovUp addTarget:self action:@selector(fovUp) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bPause = [self btn:CGRectMake(10, 250, w - 20, 26) title:@"PAUZA DOTYK" size:11];
+                  [_bPause addTarget:self action:@selector(togglePause) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bRescan = [self btn:CGRectMake(10, 280, w - 20, 26) title:@"PRZESKANUJ" size:11];
+                  [_bRescan addTarget:self action:@selector(rescan) forControlEvents:UIControlEventTouchUpInside];
+
+                  _bDiag = [self btn:CGRectMake(10, 310, w - 20, 26) title:@"DIAGNOSTYKA" size:11];
+                  [_bDiag addTarget:self action:@selector(diag) forControlEvents:UIControlEventTouchUpInside];
+
+                  _status = [[UILabel alloc] initWithFrame:CGRectMake(10, 340, w - 20, 32)];
+                  _status.text = @"gotowy";
+                  _status.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+                  _status.font = [UIFont systemFontOfSize:9];
+                  _status.numberOfLines = 2;
+                  [self addSubview:_status];
+
+                  UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)];
+                  [self addGestureRecognizer:pan];
+
+                  self.names = YES;
+                  self.dists = YES;
+                  self.pause = YES;
+                  self.tint = Palette()[0];
+                  [self paint];
+              }
+              return self;
+          }
+
+          - (UIButton *)btn:(CGRect)f title:(NSString *)t size:(CGFloat)s {
+              UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+              b.frame = f;
+              b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
+              b.layer.cornerRadius = 8;
+              [b setTitle:t forState:UIControlStateNormal];
+              [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+              b.titleLabel.font = [UIFont boldSystemFontOfSize:s];
+              [self addSubview:b];
+              return b;
+          }
+
+          - (void)paint {
+              UIColor *off = [UIColor colorWithWhite:1 alpha:0.1];
+              UIColor *on = [UIColor colorWithWhite:1 alpha:0.24];
+              _bNames.backgroundColor = self.names ? on : off;
+              _bDist.backgroundColor = self.dists ? on : off;
+              _bHit.backgroundColor = self.hitbox ? on : off;
+              _bMagic.backgroundColor = self.magic ? on : off;
+              _bRecoil.backgroundColor = self.norecoil ? on : off;
+              _bPause.backgroundColor = self.pause ? on : off;
+              _bAim.backgroundColor = self.aim ? [self.tint colorWithAlphaComponent:0.55] : off;
+              _bColor.backgroundColor = [self.tint colorWithAlphaComponent:0.55];
+          }
+
+          - (void)drag:(UIPanGestureRecognizer *)g {
+              CGPoint t = [g translationInView:self.superview];
+              CGPoint c = self.center;
+              self.center = CGPointMake(c.x + t.x, c.y + t.y);
+              [g setTranslation:CGPointZero inView:self.superview];
+              CGSize sup = self.superview.bounds.size;
+              CGRect f = self.frame;
+              f.origin.x = MAX(4, MIN(f.origin.x, sup.width - f.size.width - 4));
+              f.origin.y = MAX(30, MIN(f.origin.y, sup.height - f.size.height - 8));
+              self.frame = f;
+          }
+
+          - (void)fold {
+              _collapsed = !_collapsed;
+              for (UIView *v in self.subviews) if (v != _title && v != _bFold && v != _bMin) v.hidden = _collapsed;
+              CGRect f = self.frame;
+              f.size.height = _collapsed ? 30 : 380;
+              self.frame = f;
+              [_bFold setTitle:_collapsed ? @"+" : @"–" forState:UIControlStateNormal];
+          }
+
+          - (void)minimize { if (self.onMinimize) self.onMinimize(); }
+
+          - (void)power {
+              _on = !_on;
+              [_bPower setTitle:_on ? @"ESP: ON" : @"ESP: OFF" forState:UIControlStateNormal];
+              _bPower.backgroundColor = _on ? [self.tint colorWithAlphaComponent:0.55] : [UIColor colorWithWhite:1 alpha:0.1];
+              if (self.onToggle) self.onToggle(_on);
+          }
+
+          - (void)nextColor {
+              NSArray<UIColor *> *p = Palette();
+              NSUInteger i = [p indexOfObject:self.tint];
+              if (i == NSNotFound) i = 0;
+              self.tint = p[(i + 1) % p.count];
+              [self paint];
+          }
+
+          - (void)toggleNames { self.names = !self.names; gShowNames = self.names; [self paint]; }
+          - (void)toggleDist { self.dists = !self.dists; gShowDist = self.dists; [self paint]; }
+
+          - (void)toggleAim {
+              self.aim = !self.aim;
+              gAimOn = self.aim;
+              [_bAim setTitle:self.aim ? @"AIM AUTO: ON" : @"AIM AUTO: OFF" forState:UIControlStateNormal];
+              [self paint];
+          }
+
+          - (void)toggleHitbox { self.hitbox = !self.hitbox; gHitbox = self.hitbox; [self paint]; }
+          - (void)toggleMagic { self.magic = !self.magic; gMagic = self.magic; [self paint]; }
+          - (void)toggleRecoil { self.norecoil = !self.norecoil; gNoRecoil = self.norecoil; [self paint]; }
+          - (void)togglePause { self.pause = !self.pause; gPauseOnTouch = self.pause; [self paint]; }
+
+          - (void)fovDown {
+              int v = gAimFov.load() - 5;
+              if (v < 10) v = 10;
+              gAimFov = v;
+              _fovLabel.text = [NSString stringWithFormat:@"FOV %d", v];
+          }
+
+          - (void)fovUp {
+              int v = gAimFov.load() + 5;
+              if (v > 160) v = 160;
+              gAimFov = v;
+              _fovLabel.text = [NSString stringWithFormat:@"FOV %d", v];
+          }
+
+          - (void)rescan { if (self.onRescan) self.onRescan(); }
+          - (void)diag { if (self.onDiag) self.onDiag(); }
+          - (void)setStatusText:(NSString *)s { _status.text = s; }
+
+          @end
+
+          @interface ESPOverlay : NSObject
+          + (instancetype)shared;
+          - (void)attach;
+          @end
+
+          @implementation ESPOverlay {
+              PassthroughView *_root;
+              UIView *_dot;
+              UIView *_aimBtn;
+              CAShapeLayer *_boxes;
+              NSMutableArray<CATextLayer *> *_labels;
+              CADisplayLink *_link;
+              dispatch_source_t _timer;
+              dispatch_queue_t _frameQ;
+              ESPMenu *_menu;
+              TouchWatch *_touch;
+          }
+
+          + (instancetype)shared {
+              static ESPOverlay *s;
+              static dispatch_once_t once;
+              dispatch_once(&once, ^{ s = [ESPOverlay new]; });
+              return s;
+          }
+
+          - (UIView *)hostContainer {
+              UIWindow *best = nil;
+              UIApplication *app = [UIApplication sharedApplication];
+              for (UIScene *sc in app.connectedScenes) {
+                  if (![sc isKindOfClass:UIWindowScene.class]) continue;
+                  for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+                      if (w.isKeyWindow) return w.rootViewController.view;
+                      if (!best && w.windowLevel == UIWindowLevelNormal) best = w;
+                  }
+              }
+              if (best) return best.rootViewController.view;
+              for (UIWindow *w in app.windows) if (w.isKeyWindow) return w.rootViewController.view;
+              return nil;
+          }
+
+          - (void)build {
+              _root = [[PassthroughView alloc] initWithFrame:CGRectMake(0, 0, 400, 800)];
+              _root.backgroundColor = [UIColor clearColor];
+              _root.userInteractionEnabled = YES;
+              _root.multipleTouchEnabled = YES;
+              _root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+              _boxes = [CAShapeLayer layer];
+              _boxes.fillColor = [UIColor clearColor].CGColor;
+              _boxes.lineWidth = 1.6;
+              _boxes.strokeColor = Palette()[0].CGColor;
+              [_root.layer addSublayer:_boxes];
+
+              _labels = [NSMutableArray array];
+              for (int i = 0; i < 64; i++) {
+                  CATextLayer *l = [CATextLayer layer];
+                  l.contentsScale = [UIScreen mainScreen].scale;
+                  l.fontSize = 11;
+                  l.alignmentMode = kCAAlignmentCenter;
+                  l.foregroundColor = [UIColor whiteColor].CGColor;
+                  l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5].CGColor;
+                  l.cornerRadius = 3;
+                  l.hidden = YES;
+                  [_root.layer addSublayer:l];
+                  [_labels addObject:l];
+              }
+
+              _aimBtn = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 72, 72)];
+              _aimBtn.backgroundColor = [UIColor colorWithRed:0.2 green:1 blue:0.35 alpha:0.22];
+              _aimBtn.layer.cornerRadius = 36;
+              _aimBtn.layer.borderWidth = 2;
+              _aimBtn.layer.borderColor = [UIColor colorWithRed:0.2 green:1 blue:0.35 alpha:0.85].CGColor;
+              UILabel *al = [[UILabel alloc] initWithFrame:_aimBtn.bounds];
+              al.text = @"AIM";
+              al.textColor = [UIColor whiteColor];
+              al.font = [UIFont boldSystemFontOfSize:15];
+              al.textAlignment = NSTextAlignmentCenter;
+              al.userInteractionEnabled = NO;
+              [_aimBtn addSubview:al];
+
+              UILongPressGestureRecognizer *hold =
+                  [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(aimHold:)];
+              hold.minimumPressDuration = 0.10;
+              hold.cancelsTouchesInView = NO;
+              [_aimBtn addGestureRecognizer:hold];
+
+              UIPanGestureRecognizer *adrag =
+                  [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragAim:)];
+              adrag.minimumNumberOfTouches = 1;
+              [_aimBtn addGestureRecognizer:adrag];
+
+              [_root addSubview:_aimBtn];
+
+              _dot = [[UIView alloc] initWithFrame:CGRectMake(12, 96, 40, 40)];
+              _dot.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.85];
+              _dot.layer.cornerRadius = 20;
+              _dot.layer.borderWidth = 1;
+              _dot.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.3].CGColor;
+              _dot.hidden = YES;
+              UILabel *dl = [[UILabel alloc] initWithFrame:_dot.bounds];
+              dl.text = @"V";
+              dl.textColor = [UIColor whiteColor];
+              dl.font = [UIFont boldSystemFontOfSize:14];
+              dl.textAlignment = NSTextAlignmentCenter;
+              dl.userInteractionEnabled = NO;
+              [_dot addSubview:dl];
+              [_dot addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(restore)]];
+              [_dot addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragDot:)]];
+              [_root addSubview:_dot];
+
+              _menu = [[ESPMenu alloc] initWithFrame:CGRectMake(12, 150, 182, 380)];
+
+              __weak ESPOverlay *wself = self;
+              __weak ESPMenu *wmenu = _menu;
+
+              _menu.onToggle = ^(BOOL on) {
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      ESPOverlay *s = wself;
+                      if (!s) return;
+                      gEspOn = on;
+                      if (!on) {
+                          gStop = true;
+                          [s clear];
+                          [wmenu setStatusText:@"wylaczone"];
+                          return;
+                      }
+                      if (Ready()) { [wmenu setStatusText:@"gotowe"]; return; }
+                      [wmenu setStatusText:@"szukam swiata..."];
+                      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ Init(); });
+                  });
+              };
+
+              _menu.onRescan = ^{
+                  dispatch_async(dispatch_get_main_queue(), ^{ [wmenu setStatusText:@"reskan..."]; });
+                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                      gStop = true;
+                      int guard = 0;
+                      while (gBusy && ++guard < 900) usleep(20000);
+                      Init();
+                  });
+              };
+
+              _menu.onDiag = ^{
+                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{ Diag(); });
+              };
+
+              _menu.onMinimize = ^{
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      ESPOverlay *s = wself;
+                      if (s) [s minimize];
+                  });
+              };
+
+              [_root addSubview:_menu];
+          }
+
+          - (void)aimHold:(UILongPressGestureRecognizer *)g {
+              if (g.state == UIGestureRecognizerStateBegan) {
+                  gAimHold = YES;
+                  _aimBtn.backgroundColor = [UIColor colorWithRed:0.2 green:1 blue:0.35 alpha:0.55];
+              } else if (g.state == UIGestureRecognizerStateEnded ||
+                         g.state == UIGestureRecognizerStateCancelled ||
+                         g.state == UIGestureRecognizerStateFailed) {
+                  gAimHold = NO;
+                  _aimBtn.backgroundColor = [UIColor colorWithRed:0.2 green:1 blue:0.35 alpha:0.22];
+              }
+          }
+
+          - (void)dragAim:(UIPanGestureRecognizer *)g {
+              CGPoint t = [g translationInView:_root];
+              CGPoint c = _aimBtn.center;
+              _aimBtn.center = CGPointMake(c.x + t.x, c.y + t.y);
+              [g setTranslation:CGPointZero inView:_root];
+              CGSize sup = _root.bounds.size;
+              CGRect f = _aimBtn.frame;
+              f.origin.x = MAX(4, MIN(f.origin.x, sup.width - f.size.width - 4));
+              f.origin.y = MAX(30, MIN(f.origin.y, sup.height - f.size.height - 8));
+              _aimBtn.frame = f;
+          }
+
+          - (void)minimize {
+              if (!_menu || !_dot) return;
+              _dot.center = CGPointMake(CGRectGetMidX(_menu.frame), CGRectGetMidY(_menu.frame));
+              _dot.hidden = NO;
+              _menu.hidden = YES;
+              [_root bringSubviewToFront:_dot];
+          }
+
+          - (void)restore {
+              if (!_menu || !_dot) return;
+              _menu.hidden = NO;
+              _dot.hidden = YES;
+              [_root bringSubviewToFront:_menu];
+          }
+
+          - (void)dragDot:(UIPanGestureRecognizer *)g {
+              CGPoint t = [g translationInView:_root];
+              CGPoint c = _dot.center;
+              _dot.center = CGPointMake(c.x + t.x, c.y + t.y);
+              [g setTranslation:CGPointZero inView:_root];
+              CGSize sup = _root.bounds.size;
+              CGRect f = _dot.frame;
+              f.origin.x = MAX(4, MIN(f.origin.x, sup.width - f.size.width - 4));
+              f.origin.y = MAX(30, MIN(f.origin.y, sup.height - f.size.height - 8));
+              _dot.frame = f;
+          }
+
+          - (void)startWorker {
+              if (_timer) return;
+              _frameQ = dispatch_queue_create("venice.esp.frame", DISPATCH_QUEUE_SERIAL);
+              dispatch_set_target_queue(_frameQ, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+              _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _frameQ);
+              dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                        50ull * NSEC_PER_MSEC, 10ull * NSEC_PER_MSEC);
+              dispatch_source_set_event_handler(_timer, ^{ ComputeFrame(); });
+              dispatch_resume(_timer);
+          }
+
+          - (void)attach {
+              UIView *container = [self hostContainer];
+              if (!container) return;
+              if (!_root) {
+                  @try { [self build]; }
+                  @catch (NSException *e) { Flog("wyjatek w build: %s", e.reason.UTF8String); return; }
+              }
+              if (_root.superview != container) {
+                  _root.frame = container.bounds;
+                  [container addSubview:_root];
+                  CGFloat top = container.safeAreaInsets.top;
+                  if (top < 20) top = 20;
+                  _menu.frame = CGRectMake(12, top + 40, 182, 380);
+                  _aimBtn.center = CGPointMake(container.bounds.size.width - 60,
+                                               container.bounds.size.height * 0.62f);
+              } else {
+                  [container bringSubviewToFront:_root];
+              }
+              if (!_touch && container) {
+                  _touch = [TouchWatch new];
+                  [container addGestureRecognizer:_touch];
+              }
+              if (!_link) {
+                  _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+                  _link.preferredFramesPerSecond = 30;
+                  [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+              }
+              [self startWorker];
+          }
+
+          - (void)clear {
+              _boxes.path = nil;
+              for (CATextLayer *l in _labels) l.hidden = YES;
+          }
+
+          - (void)tick {
+              if (!_root) return;
+              gScrW = (float)_root.bounds.size.width;
+              gScrH = (float)_root.bounds.size.height;
+              _boxes.frame = _root.bounds;
+              if (_menu.tint) _boxes.strokeColor = _menu.tint.CGColor;
+
+              if (!gEspOn) return;
+
+              if (!Ready()) {
+                  [_menu setStatusText:[NSString stringWithUTF8String:Status().c_str()]];
+                  [self clear];
+                  return;
+              }
+
+              std::vector<Box> list;
+              {
+                  std::lock_guard<std::mutex> lk(gBoxLock);
+                  list = gBoxes;
+              }
+
+              if (list.empty()) {
+                  [_menu setStatusText:@"OK celow:0"];
+                  [self clear];
+                  return;
+              }
+
+              [_menu setStatusText:[NSString stringWithFormat:@"OK celow:%d", (int)list.size()]];
+
+              UIBezierPath *path = [UIBezierPath bezierPath];
+              NSUInteger used = 0;
+              for (auto &b : list) {
+                  [path appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(b.x, b.y, b.w, b.h)]];
+                  if (used < _labels.count && !b.text.empty()) {
+                      CATextLayer *l = _labels[used++];
+                      l.string = [NSString stringWithUTF8String:b.text.c_str()];
+                      l.frame = CGRectMake(b.x + b.w * 0.5f - 70, b.y - 15, 140, 14);
+                      l.hidden = NO;
+                  }
+              }
+              for (NSUInteger i = used; i < _labels.count; i++) _labels[i].hidden = YES;
+              _boxes.path = path.CGPath;
+          }
+
+          @end
+
+          __attribute__((constructor)) static void esp_entry(void) {
+              InstallHandlers();
+              @autoreleasepool {
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      Flog("dylib zaladowany, build 21, iPhone 12.61.0_1798132097 EZFN");
+                      __block int n = 0;
+                      [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t) {
+                          [[ESPOverlay shared] attach];
+                          if (++n > 60) [t invalidate];
+                      }];
+                  });
+              }
+          }
+          SRC
+
+      - name: Build
+        run: |
+          export THEOS=$HOME/theos
+          export PATH=$THEOS/bin:$PATH
+          make FINALPACKAGE=1
+          cp .theos/obj/FortniteESP.dylib FortniteESP.dylib
+          ldid -S FortniteESP.dylib
+          lipo -info FortniteESP.dylib
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          files: FortniteESP.dylib
